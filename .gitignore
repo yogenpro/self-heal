@@ -1,0 +1,21 @@
+# Local-only handoff & operational notes (keep out of public Git)
+*.local.md
+HANDOFF.local.md
+PRIVATE_HANDOFF.local.md
+
+# Secrets & environment
+.env
+.env.*
+*.pem
+*.key
+
+# Recovery & runtime artifacts
+.recovery/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.venv/
+dist/
+build/
+*.egg-info/

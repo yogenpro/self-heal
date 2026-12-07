@@ -1,0 +1,446 @@
+name: Reusable 5-stage privilege-separated self-heal
+
+on:
+  workflow_call:
+    inputs:
+      engine_ref:
+        description: Full 40-character commit SHA of yogenpro/self-heal to execute
+        required: true
+        type: string
+      policy_path:
+        description: Path to repository self-heal policy JSON
+        required: false
+        default: .github/self-heal/policy.json
+        type: string
+      incident_json:
+        description: JSON string matching schemas/incident.schema.json
+        required: true
+        type: string
+      repair_prompt_path:
+        description: Optional repository-relative repair prompt path (falls back to engine default)
+        required: false
+        default: ''
+        type: string
+      review_prompt_path:
+        description: Optional repository-relative review prompt path (falls back to engine default)
+        required: false
+        default: ''
+        type: string
+      repair_chain:
+        description: Ordered comma-separated backend chain for repair
+        required: false
+        default: 'agy_remote,deepseek:deepseek-reasoner'
+        type: string
+      review_chain:
+        description: Ordered comma-separated backend chain for independent review
+        required: false
+        default: 'deepseek:deepseek-reasoner,agy_remote'
+        type: string
+      prefer_distinct_reviewer_provider:
+        description: Prefer a reviewer from a different provider family than the repair author
+        required: false
+        default: true
+        type: boolean
+      backend_timeout_seconds:
+        description: Per-backend timeout in seconds
+        required: false
+        default: 300
+        type: number
+    secrets:
+      AGY_WORKER_URL:
+        required: false
+      AGY_WORKER_SECRET:
+        required: false
+      AGY_CF_ACCESS_CLIENT_ID:
+        required: false
+      AGY_CF_ACCESS_CLIENT_SECRET:
+        required: false
+      DEEPSEEK_API_KEY:
+        required: false
+      GEMINI_API_KEY:
+        required: false
+      OPENAI_API_KEY:
+        required: false
+      ANTHROPIC_API_KEY:
+        required: false
+      OPENAI_COMPAT_BASE_URL:
+        required: false
+      OPENAI_COMPAT_API_KEY:
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: self-heal-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      contents: read
+      actions: read
+      issues: write
+    outputs:
+      mode: ${{ steps.prepare.outputs.mode }}
+      issue: ${{ steps.prepare.outputs.issue }}
+      base_sha: ${{ steps.prepare.outputs.base_sha }}
+    steps:
+      - name: Verify pinned 40-char engine_ref
+        env:
+          ENGINE_REF: ${{ inputs.engine_ref }}
+        run: |
+          if ! printf '%s' "$ENGINE_REF" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo '::error::engine_ref must be a full 40-character commit SHA.'
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          repository: yogenpro/self-heal
+          ref: ${{ inputs.engine_ref }}
+          path: .self-heal-engine
+          persist-credentials: false
+
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+        with:
+          python-version: '3.12'
+
+      - name: Validate incident, deduplicate, open tracking issue and classify
+        id: prepare
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INCIDENT_JSON: ${{ inputs.incident_json }}
+          POLICY_PATH: ${{ inputs.policy_path }}
+          PYTHONPATH: .self-heal-engine
+        run: |
+          mkdir -p .recovery
+          printf '%s\n' "$INCIDENT_JSON" > .recovery/incident.json
+          python3 -m healer prepare \
+            --policy "$POLICY_PATH" \
+            --incident .recovery/incident.json \
+            --directory .recovery \
+            --repo-root .
+
+      - name: Upload bounded recovery evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7
+        with:
+          name: self-heal-input
+          path: .recovery/evidence.json
+          retention-days: 7
+          if-no-files-found: ignore
+
+  repair:
+    needs: prepare
+    if: needs.prepare.outputs.mode == 'repair'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.base_sha }}
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          repository: yogenpro/self-heal
+          ref: ${{ inputs.engine_ref }}
+          path: /tmp/self-heal-engine
+          persist-credentials: false
+
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131  # v7
+        with:
+          name: self-heal-input
+          path: .recovery
+
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+        with:
+          python-version: '3.12'
+
+      - name: Drop sudo and enforce read-only checkout before AI invocation
+        run: |
+          if command -v sudo >/dev/null 2>&1; then
+            sudo -n sh -c 'rm -f /etc/sudoers.d/* && chmod 0440 /etc/sudoers && sed -i "/^runner/d" /etc/sudoers' 2>/dev/null || true
+            if sudo -n true 2>/dev/null; then
+              echo '::error::Failed to drop passwordless sudo before read-only AI step.'
+              exit 1
+            fi
+          fi
+          rm -rf .git
+          chmod -R a-w .
+
+      - name: Run pluggable read-only repair fallback chain
+        env:
+          PYTHONPATH: /tmp/self-heal-engine
+          REPAIR_CHAIN: ${{ inputs.repair_chain }}
+          REPAIR_PROMPT_PATH: ${{ inputs.repair_prompt_path }}
+          TIMEOUT_SECS: ${{ inputs.backend_timeout_seconds }}
+          AGY_WORKER_URL: ${{ secrets.AGY_WORKER_URL }}
+          AGY_WORKER_SECRET: ${{ secrets.AGY_WORKER_SECRET }}
+          AGY_CF_ACCESS_CLIENT_ID: ${{ secrets.AGY_CF_ACCESS_CLIENT_ID }}
+          AGY_CF_ACCESS_CLIENT_SECRET: ${{ secrets.AGY_CF_ACCESS_CLIENT_SECRET }}
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_COMPAT_BASE_URL: ${{ secrets.OPENAI_COMPAT_BASE_URL }}
+          OPENAI_COMPAT_API_KEY: ${{ secrets.OPENAI_COMPAT_API_KEY }}
+        run: |
+          PROMPT_FILE="/tmp/self-heal-engine/prompts/default-repair.md"
+          if [ -n "$REPAIR_PROMPT_PATH" ] && [ -f "$REPAIR_PROMPT_PATH" ]; then
+            PROMPT_FILE="$REPAIR_PROMPT_PATH"
+          fi
+          mkdir -p /tmp/self-heal-out
+          python3 -m healer run-backend \
+            --chain "$REPAIR_CHAIN" \
+            --repo-root . \
+            --prompt-file "$PROMPT_FILE" \
+            --schema proposal \
+            --output-file /tmp/self-heal-out/proposal.json \
+            --telemetry-file /tmp/self-heal-out/repair_telemetry.json \
+            --timeout "$TIMEOUT_SECS"
+
+      - name: Upload structured repair proposal and telemetry
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7
+        with:
+          name: self-heal-proposal
+          path: |
+            /tmp/self-heal-out/proposal.json
+            /tmp/self-heal-out/repair_telemetry.json
+          retention-days: 7
+          if-no-files-found: ignore
+
+  publish:
+    needs: [prepare, repair]
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
+      issues: write
+    outputs:
+      ci_ok: ${{ steps.publish.outputs.ci_ok }}
+      pr: ${{ steps.publish.outputs.pr }}
+      head_sha: ${{ steps.publish.outputs.head_sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.base_sha }}
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          repository: yogenpro/self-heal
+          ref: ${{ inputs.engine_ref }}
+          path: .self-heal-engine
+          persist-credentials: false
+
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131  # v7
+        with:
+          name: self-heal-input
+          path: .recovery
+
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131  # v7
+        with:
+          name: self-heal-proposal
+          path: .recovery
+
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+        with:
+          python-version: '3.12'
+
+      - name: Enforce policy, open PR and await exact-head secret-free CI
+        id: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          POLICY_PATH: ${{ inputs.policy_path }}
+          PYTHONPATH: .self-heal-engine
+        run: |
+          python3 -m healer publish \
+            --policy "$POLICY_PATH" \
+            --directory .recovery \
+            --repo-root .
+
+      - name: Upload tested candidate binding
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7
+        with:
+          name: self-heal-candidate
+          path: .recovery/candidate.json
+          retention-days: 7
+          if-no-files-found: ignore
+
+  review:
+    needs: [prepare, publish]
+    if: needs.publish.outputs.ci_ok == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.base_sha }}
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          repository: yogenpro/self-heal
+          ref: ${{ inputs.engine_ref }}
+          path: /tmp/self-heal-engine
+          persist-credentials: false
+
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131  # v7
+        with:
+          name: self-heal-input
+          path: .recovery
+
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131  # v7
+        with:
+          name: self-heal-proposal
+          path: .recovery
+
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131  # v7
+        with:
+          name: self-heal-candidate
+          path: .recovery
+
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+        with:
+          python-version: '3.12'
+
+      - name: Drop sudo and enforce read-only checkout before independent review
+        run: |
+          if command -v sudo >/dev/null 2>&1; then
+            sudo -n sh -c 'rm -f /etc/sudoers.d/* && chmod 0440 /etc/sudoers && sed -i "/^runner/d" /etc/sudoers' 2>/dev/null || true
+            if sudo -n true 2>/dev/null; then
+              echo '::error::Failed to drop passwordless sudo before read-only review step.'
+              exit 1
+            fi
+          fi
+          rm -rf .git
+          chmod -R a-w .
+
+      - name: Run independent read-only review (preferring distinct provider)
+        env:
+          PYTHONPATH: /tmp/self-heal-engine
+          REVIEW_CHAIN: ${{ inputs.review_chain }}
+          REVIEW_PROMPT_PATH: ${{ inputs.review_prompt_path }}
+          PREFER_DISTINCT: ${{ inputs.prefer_distinct_reviewer_provider }}
+          TIMEOUT_SECS: ${{ inputs.backend_timeout_seconds }}
+          AGY_WORKER_URL: ${{ secrets.AGY_WORKER_URL }}
+          AGY_WORKER_SECRET: ${{ secrets.AGY_WORKER_SECRET }}
+          AGY_CF_ACCESS_CLIENT_ID: ${{ secrets.AGY_CF_ACCESS_CLIENT_ID }}
+          AGY_CF_ACCESS_CLIENT_SECRET: ${{ secrets.AGY_CF_ACCESS_CLIENT_SECRET }}
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_COMPAT_BASE_URL: ${{ secrets.OPENAI_COMPAT_BASE_URL }}
+          OPENAI_COMPAT_API_KEY: ${{ secrets.OPENAI_COMPAT_API_KEY }}
+        run: |
+          PROMPT_FILE="/tmp/self-heal-engine/prompts/default-review.md"
+          if [ -n "$REVIEW_PROMPT_PATH" ] && [ -f "$REVIEW_PROMPT_PATH" ]; then
+            PROMPT_FILE="$REVIEW_PROMPT_PATH"
+          fi
+          mkdir -p /tmp/self-heal-out
+          EXTRA_ARGS=()
+          if [ "$PREFER_DISTINCT" = "true" ] && [ -f .recovery/repair_telemetry.json ]; then
+            EXTRA_ARGS+=(--avoid-provider-from .recovery/repair_telemetry.json)
+          fi
+          python3 -m healer run-backend \
+            --chain "$REVIEW_CHAIN" \
+            --repo-root . \
+            --prompt-file "$PROMPT_FILE" \
+            --schema review \
+            --output-file /tmp/self-heal-out/review.json \
+            --telemetry-file /tmp/self-heal-out/review_telemetry.json \
+            --timeout "$TIMEOUT_SECS" \
+            "${EXTRA_ARGS[@]}"
+
+      - name: Upload independent review verdict
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7
+        with:
+          name: self-heal-review
+          path: |
+            /tmp/self-heal-out/review.json
+            /tmp/self-heal-out/review_telemetry.json
+          retention-days: 7
+          if-no-files-found: ignore
+
+  finalize:
+    needs: [prepare, repair, publish, review]
+    if: always() && !cancelled() && needs.prepare.outputs.issue != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
+      issues: write
+      statuses: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.base_sha }}
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          repository: yogenpro/self-heal
+          ref: ${{ inputs.engine_ref }}
+          path: .self-heal-engine
+          persist-credentials: false
+
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131  # v7
+        with:
+          name: self-heal-input
+          path: .recovery
+
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131  # v7
+        if: needs.repair.result == 'success'
+        with:
+          name: self-heal-proposal
+          path: .recovery
+
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131  # v7
+        if: needs.publish.result == 'success'
+        with:
+          name: self-heal-candidate
+          path: .recovery
+
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131  # v7
+        if: needs.review.result == 'success'
+        with:
+          name: self-heal-review
+          path: .recovery
+
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+        with:
+          python-version: '3.12'
+
+      - name: Revalidate review, blobs, CI and finalize (assign or exact-tree merge)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          POLICY_PATH: ${{ inputs.policy_path }}
+          PYTHONPATH: .self-heal-engine
+        run: |
+          python3 -m healer finalize \
+            --policy "$POLICY_PATH" \
+            --directory .recovery \
+            --repo-root .

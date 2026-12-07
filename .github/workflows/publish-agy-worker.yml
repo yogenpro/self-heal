@@ -1,0 +1,63 @@
+name: Publish agy-worker image
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'Dockerfile.agy-worker'
+      - 'healer/**'
+      - 'schemas/**'
+      - 'pyproject.toml'
+      - '.github/workflows/publish-agy-worker.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+  id-token: write
+
+jobs:
+  build-and-sign:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+        with:
+          python-version: '3.12'
+
+      - name: Run test suite before publishing
+        run: python3 -m unittest discover -s tests -p 'test_*.py' -v
+
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1  # v4.4.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069  # v4.4.1
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550  # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7.4.0
+        id: build
+        with:
+          context: .
+          file: Dockerfile.agy-worker
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ghcr.io/${{ github.repository }}-agy-worker:sha-${{ github.sha }}
+            ghcr.io/${{ github.repository }}-agy-worker:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab  # v4.1.4
+
+      - name: Sign published image digest with keyless OIDC Cosign
+        env:
+          IMAGE_REF: ghcr.io/${{ github.repository }}-agy-worker@${{ steps.build.outputs.digest }}
+        run: |
+          cosign sign --yes "$IMAGE_REF"
+          echo "Signed immutable digest: $IMAGE_REF"

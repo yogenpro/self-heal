@@ -1,0 +1,166 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Self-Heal Repository Policy",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "service",
+    "autonomy_mode",
+    "allowed_paths",
+    "verify_workflow",
+    "deploy_adapter"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "service": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 80,
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,79}$"
+    },
+    "autonomy_mode": {
+      "type": "string",
+      "enum": ["pr-only", "bounded-auto-merge"]
+    },
+    "max_files": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 20
+    },
+    "max_file_bytes": {
+      "type": "integer",
+      "minimum": 1024,
+      "maximum": 262144
+    },
+    "max_proposal_bytes": {
+      "type": "integer",
+      "minimum": 2048,
+      "maximum": 1048576
+    },
+    "allowed_paths": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 256
+      }
+    },
+    "forbidden_paths": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 256
+      }
+    },
+    "require_new_test_patterns": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 256
+      }
+    },
+    "immutable_existing_patterns": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 256
+      }
+    },
+    "ast_guards": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": ["none", "safe_python", "pure_parser"]
+        },
+        "target_paths": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "editable_functions": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "helper_prefix": {
+          "type": "string"
+        },
+        "allowed_added_imports": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "protected_calls": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "preserve_raises": {
+          "type": "boolean"
+        },
+        "allowed_test_imports": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "non_code_error_patterns": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "pattern", "reason"],
+        "properties": {
+          "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+          "pattern": { "type": "string", "minLength": 1, "maxLength": 512 },
+          "reason": { "type": "string", "minLength": 1, "maxLength": 400 }
+        }
+      }
+    },
+    "verify_workflow": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9._-]+\\.ya?ml$"
+    },
+    "verify_required_jobs": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1, "maxLength": 128 }
+    },
+    "deploy_adapter": {
+      "type": "string",
+      "enum": ["github-actions", "cloudflare-hook", "host-pull", "none"]
+    },
+    "replacement_workflow": {
+      "type": "string",
+      "maxLength": 128
+    },
+    "cooldown_hours": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 168
+    },
+    "max_attempts_per_fingerprint": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 3
+    },
+    "prefer_distinct_reviewer_provider": {
+      "type": "boolean"
+    },
+    "repair_chain": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 3, "maxLength": 160 }
+    },
+    "review_chain": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 3, "maxLength": 160 }
+    }
+  }
+}

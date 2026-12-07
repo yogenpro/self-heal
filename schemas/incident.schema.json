@@ -1,0 +1,83 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Self-Heal Incident Envelope",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "service",
+    "repo",
+    "source",
+    "incident_id",
+    "fingerprint",
+    "occurred_at",
+    "summary"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "service": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 80,
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,79}$"
+    },
+    "repo": {
+      "type": "string",
+      "minLength": 3,
+      "maxLength": 140,
+      "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"
+    },
+    "source": {
+      "type": "string",
+      "enum": ["grafana-loki", "github-actions", "cloudflare", "manual"]
+    },
+    "incident_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9._:-]+$"
+    },
+    "fingerprint": {
+      "type": "string",
+      "minLength": 8,
+      "maxLength": 128,
+      "pattern": "^[a-f0-9]{8,128}$"
+    },
+    "occurred_at": {
+      "type": "string",
+      "minLength": 20,
+      "maxLength": 40
+    },
+    "failing_ref": {
+      "type": "string",
+      "maxLength": 256
+    },
+    "error_class": {
+      "type": "string",
+      "maxLength": 128
+    },
+    "summary": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 2000
+    },
+    "traceback_redacted": {
+      "type": "string",
+      "maxLength": 24576
+    },
+    "context_artifact_ref": {
+      "type": "string",
+      "maxLength": 512
+    },
+    "metadata": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string",
+        "maxLength": 512
+      }
+    }
+  }
+}

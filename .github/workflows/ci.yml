@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+        with:
+          python-version: '3.12'
+      - name: Run unit and security test suite
+        run: python3 -m unittest discover -s tests -p 'test_*.py' -v
+      - name: Verify all workflow actions are 40-char SHA pinned
+        run: |
+          python3 - << 'PY'
+          import pathlib, re, sys
+          bad = []
+          for wf in sorted(pathlib.Path(".github/workflows").glob("*.yml")):
+              for lineno, line in enumerate(wf.read_text(encoding="utf-8").splitlines(), 1):
+                  m = re.match(r"^\s*-?\s*uses:\s*([^\s#]+)", line)
+                  if not m:
+                      continue
+                  ref = m.group(1)
+                  if ref.startswith("./"):
+                      continue
+                  if "@" not in ref or not re.fullmatch(r"[0-9a-f]{40}", ref.split("@", 1)[1]):
+                      bad.append(f"{wf}:{lineno}: unpinned action {ref}")
+          if bad:
+              print("\n".join(bad), file=sys.stderr)
+              sys.exit(1)
+          print("All workflow actions are 40-char SHA pinned.")
+          PY
+      - name: Verify public-safe repository hygiene
+        run: |
+          python3 - << 'PY'
+          import pathlib, sys
+          forbidden = ["HANDOFF.local.md", "PRIVATE_HANDOFF.local.md", ".env"]
+          present = [p for p in forbidden if pathlib.Path(p).exists()]
+          if present:
+              print(f"Forbidden local/secret files tracked: {present}", file=sys.stderr)
+              sys.exit(1)
+          print("Public-safe hygiene checks passed.")
+          PY
