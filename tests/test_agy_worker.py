@@ -12,8 +12,8 @@ import urllib.request
 from pathlib import Path
 
 from healer.agy_worker import AgyWorkerServer, BundleError, safe_extract_tar_gz, verify_hmac_headers
-from healer.backends.agy_remote import AgyRemoteBackend, sign_request
-from healer.backends.base import BackendResult, BackendSpec, RetryableFallbackError
+from healer.backends.agy_remote import AgyRemoteBackend, pack_readonly_workspace, sign_request
+from healer.backends.base import BackendResult, BackendSpec, RetryableFallbackError, SchemaInvalidError
 from healer.schema_validate import load_schema
 
 
@@ -126,6 +126,7 @@ class AgyWorkerTests(unittest.TestCase):
                     env={
                         "AGY_WORKER_URL": f"http://127.0.0.1:{port}",
                         "AGY_WORKER_SECRET": self.secret,
+                        "AGY_POLL_INTERVAL_SECONDS": "0.05",
                     },
                 )
                 self.assertEqual(res.provider, "agy_remote")
@@ -134,6 +135,53 @@ class AgyWorkerTests(unittest.TestCase):
                 self.assertTrue(fake.observed["file_exists"])
                 self.assertTrue(fake.observed["env_excluded"])
                 self.assertTrue(fake.observed["write_blocked"])
+
+                # Legacy synchronous /v1/run still works
+                tar_b64 = base64.b64encode(pack_readonly_workspace(root)).decode("ascii")
+                sync_body = json.dumps({
+                    "prompt": "Inspect src/main.py",
+                    "schema": self.schema,
+                    "workspace_tar_gz_b64": tar_b64,
+                }).encode("utf-8")
+                ts = str(int(time.time()))
+                sync_req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/v1/run",
+                    data=sync_body,
+                    headers={
+                        "Content-Type": "application/json",
+                        "X-Self-Heal-Timestamp": ts,
+                        "X-Self-Heal-Signature": sign_request(self.secret, ts, sync_body),
+                    },
+                    method="POST",
+                )
+                with urllib.request.urlopen(sync_req, timeout=5) as resp:
+                    sync_out = json.loads(resp.read().decode())
+                    self.assertEqual(sync_out["status"], "ok")
+
+                # Poll endpoint enforces HMAC auth and rejects unknown/malformed job IDs
+                bad_poll = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/v1/jobs/{'a' * 32}",
+                    method="GET",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_unauth:
+                    urllib.request.urlopen(bad_poll, timeout=5)
+                ctx_unauth.exception.close()
+                self.assertEqual(ctx_unauth.exception.code, 401)
+
+                missing_path = f"/v1/jobs/{'b' * 32}"
+                ts2 = str(int(time.time()))
+                missing_poll = urllib.request.Request(
+                    f"http://127.0.0.1:{port}{missing_path}",
+                    headers={
+                        "X-Self-Heal-Timestamp": ts2,
+                        "X-Self-Heal-Signature": sign_request(self.secret, ts2, missing_path.encode("utf-8")),
+                    },
+                    method="GET",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_missing:
+                    urllib.request.urlopen(missing_poll, timeout=5)
+                ctx_missing.exception.close()
+                self.assertEqual(ctx_missing.exception.code, 404)
 
                 # Wrong secret gets 401 -> RetryableFallbackError
                 with self.assertRaises(RetryableFallbackError):
@@ -145,6 +193,39 @@ class AgyWorkerTests(unittest.TestCase):
                         env={
                             "AGY_WORKER_URL": f"http://127.0.0.1:{port}",
                             "AGY_WORKER_SECRET": "wrong-" + self.secret,
+                            "AGY_POLL_INTERVAL_SECONDS": "0.05",
+                        },
+                    )
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_async_job_propagates_schema_invalid_422(self):
+        class _SchemaFailingBackend:
+            name = "agy"
+
+            def run(self, **kwargs):
+                raise SchemaInvalidError("bad json")
+
+        server = AgyWorkerServer(("127.0.0.1", 0), secret=self.secret, backend=_SchemaFailingBackend())
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as repo_tmp:
+                root = Path(repo_tmp)
+                (root / "main.py").write_text("x = 1\n", encoding="utf-8")
+                client = AgyRemoteBackend()
+                with self.assertRaises(SchemaInvalidError):
+                    client.run(
+                        spec=BackendSpec(provider="agy_remote"),
+                        repo_root=root,
+                        prompt="Inspect",
+                        schema=self.schema,
+                        env={
+                            "AGY_WORKER_URL": f"http://127.0.0.1:{port}",
+                            "AGY_WORKER_SECRET": self.secret,
+                            "AGY_POLL_INTERVAL_SECONDS": "0.05",
                         },
                     )
         finally:
@@ -163,7 +244,11 @@ class AgyWorkerTests(unittest.TestCase):
                 root = Path(repo_tmp)
                 (root / "src").mkdir()
                 (root / "src" / "main.py").write_text("x = 1\n", encoding="utf-8")
-                env = {"AGY_WORKER_URL": f"http://127.0.0.1:{port}", "AGY_WORKER_SECRET": self.secret}
+                env = {
+                    "AGY_WORKER_URL": f"http://127.0.0.1:{port}",
+                    "AGY_WORKER_SECRET": self.secret,
+                    "AGY_POLL_INTERVAL_SECONDS": "0.05",
+                }
                 client = AgyRemoteBackend()
 
                 t1 = threading.Thread(

@@ -53,7 +53,16 @@ class GitHubClient:
             args += ["--input", "-"]
             data = json.dumps(body).encode("utf-8")
         proc = subprocess.run(args, input=data, capture_output=True, timeout=90)
-        require(proc.returncode == 0, f"GitHub API request failed: {method} {path}")
+        if proc.returncode != 0:
+            err_detail = redact_text(
+                (proc.stderr or proc.stdout or b"").decode("utf-8", errors="replace").strip(),
+                collect_env_secrets(),
+                max_bytes=512,
+            )
+            msg = f"GitHub API request failed: {method} {path}"
+            if err_detail:
+                msg = f"{msg} ({err_detail})"
+            require(False, msg)
         if binary:
             return proc.stdout
         return json.loads(proc.stdout) if proc.stdout else None

@@ -17,6 +17,8 @@ import hmac
 import io
 import json
 import os
+import re
+import secrets
 import shutil
 import stat
 import tarfile
@@ -49,6 +51,9 @@ MAX_PROMPT_BYTES = 256 * 1024
 MAX_SCHEMA_BYTES = 64 * 1024
 MAX_TIMEOUT_SECONDS = 600
 REPLAY_WINDOW_SECONDS = 300
+JOB_TTL_SECONDS = 900
+MAX_RETAINED_JOBS = 64
+JOB_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 
 
 class BundleError(ValueError):
@@ -184,7 +189,145 @@ class AgyWorkerServer(ThreadingHTTPServer):
         raw_env.pop("AGY_WORKER_SECRET", None)
         self.worker_env = raw_env
         self.clock = time.time if clock is None else clock
+        self._jobs_lock = threading.Lock()
+        self._jobs: dict[str, dict[str, Any]] = {}
         super().__init__(server_address, _AgyWorkerHandler)
+
+    def _prune_jobs_locked(self, now: float) -> None:
+        expired = [
+            jid
+            for jid, rec in self._jobs.items()
+            if rec.get("status") != "running" and (now - float(rec.get("updated_at", 0.0))) > JOB_TTL_SECONDS
+        ]
+        for jid in expired:
+            self._jobs.pop(jid, None)
+        if len(self._jobs) > MAX_RETAINED_JOBS:
+            completed = sorted(
+                ((float(rec.get("updated_at", 0.0)), jid) for jid, rec in self._jobs.items() if rec.get("status") != "running")
+            )
+            for _, jid in completed[: max(0, len(self._jobs) - MAX_RETAINED_JOBS)]:
+                self._jobs.pop(jid, None)
+
+    def execute_workspace_job(
+        self,
+        *,
+        tar_bytes: bytes,
+        model: str,
+        effort: str,
+        prompt: str,
+        schema: dict[str, Any],
+        timeout_seconds: int,
+    ) -> tuple[int, dict[str, Any]]:
+        tmp_root = Path(tempfile.mkdtemp(prefix="agy-worker-job-"))
+        ws_dir = tmp_root / "workspace"
+        ws_dir.mkdir(mode=0o700)
+        try:
+            safe_extract_tar_gz(tar_bytes, ws_dir)
+            _chmod_tree(ws_dir, readonly=True)
+
+            spec = BackendSpec(provider="agy", model=model, effort=effort)
+            result = self.backend.run(
+                spec=spec,
+                repo_root=ws_dir,
+                prompt=prompt,
+                schema=schema,
+                timeout_seconds=timeout_seconds,
+                env=self.worker_env,
+            )
+            return 200, {
+                "status": "ok",
+                "provider": result.provider,
+                "model": result.model,
+                "output": result.output,
+                "duration_seconds": result.duration_seconds,
+                "usage": result.usage,
+            }
+        except BundleError as exc:
+            return 400, {"status": "error", "error": str(exc)}
+        except SchemaInvalidError as exc:
+            return 422, {
+                "status": "schema_invalid",
+                "error": redact_text(str(exc), (self.worker_secret,), max_bytes=1024),
+            }
+        except RetryableFallbackError as exc:
+            return 503, {
+                "status": "retryable_fallback",
+                "error": redact_text(str(exc), (self.worker_secret,), max_bytes=1024),
+            }
+        except Exception as exc:
+            return 500, {
+                "status": "error",
+                "error": redact_text(f"Worker internal failure: {type(exc).__name__}", (self.worker_secret,)),
+            }
+        finally:
+            try:
+                _chmod_tree(ws_dir, readonly=False)
+            except OSError:
+                pass
+            shutil.rmtree(tmp_root, ignore_errors=True)
+
+    def start_async_job(
+        self,
+        *,
+        tar_bytes: bytes,
+        model: str,
+        effort: str,
+        prompt: str,
+        schema: dict[str, Any],
+        timeout_seconds: int,
+    ) -> str | None:
+        if not self.semaphore.acquire(blocking=False):
+            return None
+        now = float(self.clock())
+        job_id = secrets.token_hex(16)
+        with self._jobs_lock:
+            self._prune_jobs_locked(now)
+            self._jobs[job_id] = {
+                "status": "running",
+                "started_at": now,
+                "updated_at": now,
+            }
+
+        def _runner() -> None:
+            try:
+                code, payload = self.execute_workspace_job(
+                    tar_bytes=tar_bytes,
+                    model=model,
+                    effort=effort,
+                    prompt=prompt,
+                    schema=schema,
+                    timeout_seconds=timeout_seconds,
+                )
+                done_now = float(self.clock())
+                with self._jobs_lock:
+                    self._jobs[job_id] = {
+                        "status": "completed" if code == 200 else "failed",
+                        "http_status": code,
+                        "payload": payload,
+                        "started_at": now,
+                        "updated_at": done_now,
+                    }
+                    self._prune_jobs_locked(done_now)
+            finally:
+                self.semaphore.release()
+
+        thread = threading.Thread(target=_runner, name=f"agy-job-{job_id[:8]}", daemon=True)
+        thread.start()
+        return job_id
+
+    def poll_async_job(self, job_id: str) -> tuple[int, dict[str, Any]]:
+        now = float(self.clock())
+        with self._jobs_lock:
+            self._prune_jobs_locked(now)
+            rec = self._jobs.get(job_id)
+            if rec is None:
+                return 404, {"status": "error", "error": "Job not found"}
+            if rec.get("status") == "running":
+                elapsed = max(0.0, round(now - float(rec.get("started_at", now)), 1))
+                return 200, {"status": "running", "job_id": job_id, "elapsed_seconds": elapsed}
+            # Single-read consumption for terminal job states.
+            self._jobs.pop(job_id, None)
+            return int(rec.get("http_status", 500)), dict(rec.get("payload") or {"status": "error", "error": "Empty job result"})
 
 
 class _AgyWorkerHandler(BaseHTTPRequestHandler):
@@ -216,23 +359,40 @@ class _AgyWorkerHandler(BaseHTTPRequestHandler):
                 "ok": True,
                 "agy_present": bool(agy_bin),
                 "oauth_token_present": token_present,
+                "async_jobs": True,
             })
             return
-        self._send_json(404, {"status": "error", "error": "Not found"})
 
-    def do_POST(self) -> None:  # noqa: N802
-        if self.path != "/v1/run":
-            self._send_json(404, {"status": "error", "error": "Not found"})
+        if self.path.startswith("/v1/jobs/"):
+            job_id = self.path.removeprefix("/v1/jobs/")
+            if not JOB_ID_RE.fullmatch(job_id):
+                self._send_json(404, {"status": "error", "error": "Not found"})
+                return
+            ok, auth_err = verify_hmac_headers(
+                self.server.worker_secret,
+                self.headers.get("X-Self-Heal-Timestamp", ""),
+                self.headers.get("X-Self-Heal-Signature", ""),
+                self.path.encode("utf-8"),
+                now=self.server.clock(),
+            )
+            if not ok:
+                self._send_json(401, {"status": "error", "error": auth_err})
+                return
+            code, payload = self.server.poll_async_job(job_id)
+            self._send_json(code, payload)
             return
 
+        self._send_json(404, {"status": "error", "error": "Not found"})
+
+    def _parse_signed_run_request(self) -> dict[str, Any] | None:
         try:
             length = int(self.headers.get("Content-Length", "0"))
         except ValueError:
             self._send_json(400, {"status": "error", "error": "Invalid Content-Length"})
-            return
+            return None
         if length <= 0 or length > MAX_REQUEST_BYTES:
             self._send_json(413, {"status": "error", "error": "Request body size outside allowed bounds"})
-            return
+            return None
 
         body = self.rfile.read(length)
         ok, auth_err = verify_hmac_headers(
@@ -244,17 +404,17 @@ class _AgyWorkerHandler(BaseHTTPRequestHandler):
         )
         if not ok:
             self._send_json(401, {"status": "error", "error": auth_err})
-            return
+            return None
 
         try:
             req_data = json.loads(body.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
             self._send_json(400, {"status": "error", "error": "Malformed JSON body"})
-            return
+            return None
 
         if not isinstance(req_data, dict):
             self._send_json(400, {"status": "error", "error": "Request body must be a JSON object"})
-            return
+            return None
 
         prompt = req_data.get("prompt")
         schema = req_data.get("schema")
@@ -265,74 +425,56 @@ class _AgyWorkerHandler(BaseHTTPRequestHandler):
             timeout_seconds = max(30, min(MAX_TIMEOUT_SECONDS, int(req_data.get("timeout_seconds", 300))))
         except (TypeError, ValueError):
             self._send_json(400, {"status": "error", "error": "Invalid timeout_seconds"})
-            return
+            return None
 
         if not isinstance(prompt, str) or not prompt.strip() or len(prompt.encode("utf-8")) > MAX_PROMPT_BYTES:
             self._send_json(400, {"status": "error", "error": "Invalid or oversized prompt"})
-            return
+            return None
         if not isinstance(schema, dict) or len(json.dumps(schema).encode("utf-8")) > MAX_SCHEMA_BYTES:
             self._send_json(400, {"status": "error", "error": "Invalid or oversized schema"})
-            return
+            return None
         if not isinstance(tar_b64, str) or not tar_b64:
             self._send_json(400, {"status": "error", "error": "Missing workspace_tar_gz_b64"})
-            return
+            return None
         try:
             tar_bytes = base64.b64decode(tar_b64, validate=True)
         except (binascii.Error, ValueError):
             self._send_json(400, {"status": "error", "error": "Invalid base64 archive"})
+            return None
+
+        return {
+            "prompt": prompt,
+            "schema": schema,
+            "tar_bytes": tar_bytes,
+            "model": model,
+            "effort": effort,
+            "timeout_seconds": timeout_seconds,
+        }
+
+    def do_POST(self) -> None:  # noqa: N802
+        if self.path not in ("/v1/run", "/v1/jobs"):
+            self._send_json(404, {"status": "error", "error": "Not found"})
+            return
+
+        parsed = self._parse_signed_run_request()
+        if parsed is None:
+            return
+
+        if self.path == "/v1/jobs":
+            job_id = self.server.start_async_job(**parsed)
+            if job_id is None:
+                self._send_json(429, {"status": "retryable_fallback", "error": "Worker busy; retry or fall back"})
+                return
+            self._send_json(202, {"status": "accepted", "job_id": job_id, "poll_after_seconds": 3})
             return
 
         if not self.server.semaphore.acquire(blocking=False):
             self._send_json(429, {"status": "retryable_fallback", "error": "Worker busy; retry or fall back"})
             return
-
-        tmp_root = Path(tempfile.mkdtemp(prefix="agy-worker-job-"))
-        ws_dir = tmp_root / "workspace"
-        ws_dir.mkdir(mode=0o700)
         try:
-            safe_extract_tar_gz(tar_bytes, ws_dir)
-            _chmod_tree(ws_dir, readonly=True)
-
-            spec = BackendSpec(provider="agy", model=model, effort=effort)
-            result = self.server.backend.run(
-                spec=spec,
-                repo_root=ws_dir,
-                prompt=prompt,
-                schema=schema,
-                timeout_seconds=timeout_seconds,
-                env=self.server.worker_env,
-            )
-            self._send_json(200, {
-                "status": "ok",
-                "provider": result.provider,
-                "model": result.model,
-                "output": result.output,
-                "duration_seconds": result.duration_seconds,
-                "usage": result.usage,
-            })
-        except BundleError as exc:
-            self._send_json(400, {"status": "error", "error": str(exc)})
-        except SchemaInvalidError as exc:
-            self._send_json(422, {
-                "status": "schema_invalid",
-                "error": redact_text(str(exc), (self.server.worker_secret,), max_bytes=1024),
-            })
-        except RetryableFallbackError as exc:
-            self._send_json(503, {
-                "status": "retryable_fallback",
-                "error": redact_text(str(exc), (self.server.worker_secret,), max_bytes=1024),
-            })
-        except Exception as exc:
-            self._send_json(500, {
-                "status": "error",
-                "error": redact_text(f"Worker internal failure: {type(exc).__name__}", (self.server.worker_secret,)),
-            })
+            code, payload = self.server.execute_workspace_job(**parsed)
+            self._send_json(code, payload)
         finally:
-            try:
-                _chmod_tree(ws_dir, readonly=False)
-            except OSError:
-                pass
-            shutil.rmtree(tmp_root, ignore_errors=True)
             self.server.semaphore.release()
 
 

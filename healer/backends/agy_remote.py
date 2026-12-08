@@ -123,9 +123,162 @@ def pack_readonly_workspace(repo_root: Path) -> bytes:
 
 
 class AgyRemoteBackend:
-    """Dispatches read-only repair/review prompts to a hardened remote `agy-worker` over HTTPS."""
+    """Dispatches read-only repair/review prompts to a hardened remote `agy-worker` over HTTPS.
+
+    Prefers async job submission (`POST /v1/jobs` + polled `GET /v1/jobs/<id>`) so long-running
+    AI reasoning never trips Cloudflare/reverse-proxy 100s origin response timeouts (HTTP 524),
+    falling back transparently to synchronous `POST /v1/run` if the worker does not expose `/v1/jobs`.
+    """
 
     name = "agy_remote"
+
+    @staticmethod
+    def _auth_headers(
+        worker_secret: str,
+        signed_payload: bytes,
+        source: Mapping[str, str],
+        *,
+        content_type: str | None = None,
+    ) -> dict[str, str]:
+        ts = str(int(time.time()))
+        headers = {
+            "X-Self-Heal-Timestamp": ts,
+            "X-Self-Heal-Signature": sign_request(worker_secret, ts, signed_payload),
+        }
+        if content_type:
+            headers["Content-Type"] = content_type
+        cf_id = (source.get("AGY_CF_ACCESS_CLIENT_ID") or "").strip()
+        cf_sec = (source.get("AGY_CF_ACCESS_CLIENT_SECRET") or "").strip()
+        if cf_id and cf_sec:
+            headers["CF-Access-Client-Id"] = cf_id
+            headers["CF-Access-Client-Secret"] = cf_sec
+        return headers
+
+    def _submit_and_poll(
+        self,
+        *,
+        worker_url: str,
+        worker_secret: str,
+        body: bytes,
+        source: Mapping[str, str],
+        secrets: list[str],
+        timeout_seconds: int,
+    ) -> dict[str, Any] | None:
+        """Submit async job via `POST /v1/jobs` and poll until complete; return None on 404 (legacy server)."""
+        headers = self._auth_headers(worker_secret, body, source, content_type="application/json")
+        req = urllib.request.Request(f"{worker_url}/v1/jobs", data=body, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=45) as resp:
+                resp_raw = resp.read().decode("utf-8", errors="replace")
+        except urllib.error.HTTPError as exc:
+            try:
+                err_body = redact_text(exc.read().decode("utf-8", errors="replace"), secrets, max_bytes=1024)
+            finally:
+                exc.close()
+            if exc.code == 404:
+                return None
+            if exc.code == 422:
+                raise SchemaInvalidError(f"Remote agy worker returned schema error (422): {err_body}") from exc
+            raise RetryableFallbackError(f"Remote agy worker HTTP {exc.code}: {err_body}") from exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise RetryableFallbackError(
+                f"Remote agy worker unreachable: {redact_text(str(exc), secrets, max_bytes=512)}"
+            ) from exc
+
+        try:
+            submit_data = json.loads(resp_raw)
+        except json.JSONDecodeError as exc:
+            raise RetryableFallbackError("Remote agy worker returned non-JSON job submission response") from exc
+
+        job_id = str(submit_data.get("job_id") or "").strip() if isinstance(submit_data, dict) else ""
+        if not job_id:
+            raise RetryableFallbackError("Remote agy worker did not return a job_id")
+
+        raw_poll = source.get("AGY_POLL_INTERVAL_SECONDS")
+        if raw_poll:
+            try:
+                poll_interval = max(0.05, min(15.0, float(raw_poll)))
+            except ValueError:
+                poll_interval = 3.0
+        else:
+            poll_interval = max(0.5, min(15.0, float(submit_data.get("poll_after_seconds", 3.0))))
+
+        deadline = time.monotonic() + max(45, int(timeout_seconds) + 30)
+        poll_path = f"/v1/jobs/{job_id}"
+        consecutive_transient = 0
+
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RetryableFallbackError(f"Remote agy worker job timed out after {timeout_seconds}s")
+            time.sleep(min(poll_interval, max(0.05, remaining)))
+
+            poll_headers = self._auth_headers(worker_secret, poll_path.encode("utf-8"), source)
+            poll_req = urllib.request.Request(f"{worker_url}{poll_path}", headers=poll_headers, method="GET")
+            try:
+                with urllib.request.urlopen(poll_req, timeout=min(30, max(5, int(deadline - time.monotonic()) + 5))) as resp:
+                    poll_raw = resp.read().decode("utf-8", errors="replace")
+                consecutive_transient = 0
+            except urllib.error.HTTPError as exc:
+                try:
+                    err_body = redact_text(exc.read().decode("utf-8", errors="replace"), secrets, max_bytes=1024)
+                finally:
+                    exc.close()
+                if exc.code == 422:
+                    raise SchemaInvalidError(f"Remote agy worker returned schema error (422): {err_body}") from exc
+                if exc.code in (502, 504, 520, 521, 522, 523, 524) and consecutive_transient < 2:
+                    consecutive_transient += 1
+                    continue
+                raise RetryableFallbackError(f"Remote agy worker poll HTTP {exc.code}: {err_body}") from exc
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                consecutive_transient += 1
+                if consecutive_transient <= 2 and time.monotonic() < deadline:
+                    continue
+                raise RetryableFallbackError(
+                    f"Remote agy worker poll unreachable: {redact_text(str(exc), secrets, max_bytes=512)}"
+                ) from exc
+
+            try:
+                data = json.loads(poll_raw)
+            except json.JSONDecodeError as exc:
+                raise RetryableFallbackError("Remote agy worker returned non-JSON poll response") from exc
+
+            if isinstance(data, dict) and data.get("status") == "running":
+                continue
+            return data
+
+    def _run_sync(
+        self,
+        *,
+        worker_url: str,
+        worker_secret: str,
+        body: bytes,
+        source: Mapping[str, str],
+        secrets: list[str],
+        timeout_seconds: int,
+    ) -> dict[str, Any]:
+        headers = self._auth_headers(worker_secret, body, source, content_type="application/json")
+        req = urllib.request.Request(f"{worker_url}/v1/run", data=body, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=max(45, int(timeout_seconds) + 30)) as resp:
+                resp_raw = resp.read().decode("utf-8", errors="replace")
+        except urllib.error.HTTPError as exc:
+            try:
+                err_body = redact_text(exc.read().decode("utf-8", errors="replace"), secrets, max_bytes=1024)
+            finally:
+                exc.close()
+            if exc.code == 422:
+                raise SchemaInvalidError(f"Remote agy worker returned schema error (422): {err_body}") from exc
+            raise RetryableFallbackError(f"Remote agy worker HTTP {exc.code}: {err_body}") from exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise RetryableFallbackError(
+                f"Remote agy worker unreachable: {redact_text(str(exc), secrets, max_bytes=512)}"
+            ) from exc
+
+        try:
+            return json.loads(resp_raw)
+        except json.JSONDecodeError as exc:
+            raise RetryableFallbackError("Remote agy worker returned non-JSON response") from exc
 
     def run(
         self,
@@ -154,41 +307,25 @@ class AgyRemoteBackend:
             "workspace_tar_gz_b64": base64.b64encode(tar_bytes).decode("ascii"),
         }
         body = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-        ts = str(int(time.time()))
-        headers = {
-            "Content-Type": "application/json",
-            "X-Self-Heal-Timestamp": ts,
-            "X-Self-Heal-Signature": sign_request(worker_secret, ts, body),
-        }
-        cf_id = (source.get("AGY_CF_ACCESS_CLIENT_ID") or "").strip()
-        cf_sec = (source.get("AGY_CF_ACCESS_CLIENT_SECRET") or "").strip()
-        if cf_id and cf_sec:
-            headers["CF-Access-Client-Id"] = cf_id
-            headers["CF-Access-Client-Secret"] = cf_sec
-
-        req = urllib.request.Request(f"{worker_url}/v1/run", data=body, headers=headers, method="POST")
         secrets = collect_env_secrets(source)
 
-        try:
-            with urllib.request.urlopen(req, timeout=max(45, int(timeout_seconds) + 30)) as resp:
-                resp_raw = resp.read().decode("utf-8", errors="replace")
-        except urllib.error.HTTPError as exc:
-            try:
-                err_body = redact_text(exc.read().decode("utf-8", errors="replace"), secrets, max_bytes=1024)
-            finally:
-                exc.close()
-            if exc.code == 422:
-                raise SchemaInvalidError(f"Remote agy worker returned schema error (422): {err_body}") from exc
-            raise RetryableFallbackError(f"Remote agy worker HTTP {exc.code}: {err_body}") from exc
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
-            raise RetryableFallbackError(
-                f"Remote agy worker unreachable: {redact_text(str(exc), secrets, max_bytes=512)}"
-            ) from exc
-
-        try:
-            data = json.loads(resp_raw)
-        except json.JSONDecodeError as exc:
-            raise RetryableFallbackError("Remote agy worker returned non-JSON response") from exc
+        data = self._submit_and_poll(
+            worker_url=worker_url,
+            worker_secret=worker_secret,
+            body=body,
+            source=source,
+            secrets=secrets,
+            timeout_seconds=timeout_seconds,
+        )
+        if data is None:
+            data = self._run_sync(
+                worker_url=worker_url,
+                worker_secret=worker_secret,
+                body=body,
+                source=source,
+                secrets=secrets,
+                timeout_seconds=timeout_seconds,
+            )
 
         if not isinstance(data, dict) or data.get("status") != "ok":
             err = redact_text(str(data.get("error") if isinstance(data, dict) else data), secrets, max_bytes=1024)
