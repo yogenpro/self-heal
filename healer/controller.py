@@ -35,6 +35,21 @@ BOT_LOGIN = "github-actions[bot]"
 MAX_EVIDENCE_BYTES = 8 * 1024 * 1024
 
 
+def _validate_github_api_path(path: str) -> None:
+    path_only = path.split("?", 1)[0]
+    lowered = path_only.lower()
+    segments = path_only.split("/")
+    require(
+        (path == "" or path.startswith("/"))
+        and "://" not in path
+        and "\\" not in path
+        and "%2e" not in lowered
+        and "%2f" not in lowered
+        and all(seg not in (".", "..") for seg in segments),
+        f"Unsafe GitHub API path: {path!r}",
+    )
+
+
 class GitHubClient:
     """Thin, path-validated wrapper over `gh api` (no token echoing)."""
 
@@ -43,10 +58,7 @@ class GitHubClient:
         self.repo = repo
 
     def api(self, path: str, method: str = "GET", body: Any = None, binary: bool = False) -> Any:
-        require(
-            (path == "" or path.startswith("/")) and "://" not in path and ".." not in path,
-            f"Unsafe GitHub API path: {path!r}",
-        )
+        _validate_github_api_path(path)
         args = ["gh", "api", f"repos/{self.repo}{path}", "--method", method]
         data = None
         if body is not None:

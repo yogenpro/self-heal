@@ -5,6 +5,7 @@ from pathlib import Path
 
 from healer.controller import (
     BOT_LOGIN,
+    _validate_github_api_path,
     escalate_incomplete_recovery,
     finalize_recovery,
     prepare_incident,
@@ -307,6 +308,25 @@ class ControllerTests(unittest.TestCase):
             self.assertIn("deepseek", body)
             self.assertIn("Edge case unchecked", body)
             self.assertIn("https://github.com/example/demo/pull/42", body)
+
+    def test_github_api_path_allows_compare_triple_dot_and_blocks_traversal(self):
+        base = "a" * 40
+        head = "b" * 40
+        _validate_github_api_path("")
+        _validate_github_api_path("/pulls")
+        _validate_github_api_path(f"/compare/{base}...{head}")
+        _validate_github_api_path("/issues?state=all&creator=github-actions%5Bbot%5D")
+        for bad in (
+            "/../other/repo",
+            "/pulls/..",
+            "/pulls/./1",
+            "/%2e%2e/other",
+            "/pulls\\..\\other",
+            "https://api.github.com/repos/x/y",
+            "pulls",
+        ):
+            with self.assertRaises(PolicyError, msg=bad):
+                _validate_github_api_path(bad)
 
 
 if __name__ == "__main__":
