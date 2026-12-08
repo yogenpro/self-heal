@@ -575,3 +575,58 @@ def finalize_recovery(
             raise PolicyError("Replacement run failed; leaving issue open for manual intervention")
 
     return {"action": "merged", "pr": candidate["pr"], "merge_sha": merge_sha}
+
+
+def _format_telemetry_line(label: str, path: Path) -> str:
+    if not path.is_file():
+        return ""
+    try:
+        data = load_json_bounded(path, max_bytes=256 * 1024)
+    except Exception:
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    provider = data.get("provider") or "unknown"
+    model = data.get("model") or "default"
+    attempts = data.get("attempts")
+    attempt_note = f" ({len(attempts)} attempt(s))" if isinstance(attempts, list) else ""
+    return f"- **{label}:** `{provider}` (`{model}`){attempt_note}"
+
+
+def escalate_incomplete_recovery(
+    *,
+    gh: GitHubClient,
+    evidence: Mapping[str, Any],
+    recovery_dir: Path,
+    reason: str,
+    review: Mapping[str, Any] | None = None,
+    candidate: Mapping[str, Any] | None = None,
+    workflow_run_id: str = "",
+) -> dict[str, Any]:
+    """Post a redacted escalation comment on the tracking issue when automated recovery cannot complete."""
+    secrets = collect_env_secrets()
+    lines = [
+        f"Automated recovery stopped before completion: {redact_text(reason, secrets, max_bytes=1000)}",
+    ]
+    if workflow_run_id:
+        lines.append(f"- **Workflow run:** https://github.com/{gh.repo}/actions/runs/{workflow_run_id}")
+    if candidate and candidate.get("pr_url"):
+        lines.append(f"- **Candidate PR:** {candidate['pr_url']}")
+    for label, fname in (
+        ("Repair backend", "repair_telemetry.json"),
+        ("Review backend", "review_telemetry.json"),
+    ):
+        tline = _format_telemetry_line(label, recovery_dir / fname)
+        if tline:
+            lines.append(tline)
+    if review and isinstance(review, Mapping):
+        rev_reason = redact_text(str(review.get("reason") or ""), secrets, max_bytes=2000)
+        if rev_reason:
+            lines.append(f"\n### Reviewer notes\n{rev_reason}")
+        risks = review.get("risks")
+        if isinstance(risks, list) and risks:
+            lines.append("\n### Risks flagged")
+            for r in risks[:10]:
+                lines.append(f"- {redact_text(str(r), secrets, max_bytes=400)}")
+    gh.comment(evidence["issue"], "\n".join(lines))
+    return {"action": "escalated", "issue": evidence["issue"], "reason": reason}

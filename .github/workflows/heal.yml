@@ -156,7 +156,7 @@ jobs:
         with:
           repository: yogenpro/self-heal
           ref: ${{ inputs.engine_ref }}
-          path: /tmp/self-heal-engine
+          path: .self-heal-engine
           persist-credentials: false
 
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131  # v7
@@ -170,6 +170,8 @@ jobs:
 
       - name: Drop sudo and enforce read-only checkout before AI invocation
         run: |
+          rm -rf /tmp/self-heal-engine
+          mv .self-heal-engine /tmp/self-heal-engine
           if command -v sudo >/dev/null 2>&1; then
             sudo -n sh -c 'rm -f /etc/sudoers.d/* && chmod 0440 /etc/sudoers && sed -i "/^runner/d" /etc/sudoers' 2>/dev/null || true
             if sudo -n true 2>/dev/null; then
@@ -301,7 +303,7 @@ jobs:
         with:
           repository: yogenpro/self-heal
           ref: ${{ inputs.engine_ref }}
-          path: /tmp/self-heal-engine
+          path: .self-heal-engine
           persist-credentials: false
 
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131  # v7
@@ -325,6 +327,8 @@ jobs:
 
       - name: Drop sudo and enforce read-only checkout before independent review
         run: |
+          rm -rf /tmp/self-heal-engine
+          mv .self-heal-engine /tmp/self-heal-engine
           if command -v sudo >/dev/null 2>&1; then
             sudo -n sh -c 'rm -f /etc/sudoers.d/* && chmod 0440 /etc/sudoers && sed -i "/^runner/d" /etc/sudoers' 2>/dev/null || true
             if sudo -n true 2>/dev/null; then
@@ -413,19 +417,22 @@ jobs:
           path: .recovery
 
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131  # v7
-        if: needs.repair.result == 'success'
+        if: always()
+        continue-on-error: true
         with:
           name: self-heal-proposal
           path: .recovery
 
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131  # v7
-        if: needs.publish.result == 'success'
+        if: always()
+        continue-on-error: true
         with:
           name: self-heal-candidate
           path: .recovery
 
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131  # v7
-        if: needs.review.result == 'success'
+        if: always()
+        continue-on-error: true
         with:
           name: self-heal-review
           path: .recovery

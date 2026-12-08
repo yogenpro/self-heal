@@ -5,6 +5,7 @@ from pathlib import Path
 
 from healer.controller import (
     BOT_LOGIN,
+    escalate_incomplete_recovery,
     finalize_recovery,
     prepare_incident,
     publish_candidate,
@@ -279,6 +280,33 @@ class ControllerTests(unittest.TestCase):
                         candidate=cand_b, review=rev_b, workflow_run_id="555", sleep_fn=lambda _: None,
                     )
                 self.assertFalse(gh_bad.pr_merged)
+
+    def test_escalate_incomplete_recovery_posts_redacted_comment(self):
+        gh = _MockGitHub()
+        with tempfile.TemporaryDirectory() as tmp:
+            rec = Path(tmp) / ".recovery"
+            rec.mkdir()
+            (rec / "repair_telemetry.json").write_text(
+                '{"provider": "deepseek", "model": "deepseek-reasoner", "attempts": [{}, {}]}\n',
+                encoding="utf-8",
+            )
+            ev = {"issue": 7, "service": "demo"}
+            out = escalate_incomplete_recovery(
+                gh=gh,
+                evidence=ev,
+                recovery_dir=rec,
+                reason="Independent reviewer did not approve the candidate PR.",
+                review={"approved": False, "reason": "Missing negative test.", "risks": ["Edge case unchecked"]},
+                candidate={"pr_url": "https://github.com/example/demo/pull/42"},
+                workflow_run_id="999",
+            )
+            self.assertEqual(out["action"], "escalated")
+            self.assertEqual(len(gh.comments), 1)
+            issue_num, body = gh.comments[0]
+            self.assertEqual(issue_num, 7)
+            self.assertIn("deepseek", body)
+            self.assertIn("Edge case unchecked", body)
+            self.assertIn("https://github.com/example/demo/pull/42", body)
 
 
 if __name__ == "__main__":

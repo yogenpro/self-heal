@@ -13,6 +13,7 @@ from healer.agy_worker import serve_forever
 from healer.backends import parse_chain, run_chain
 from healer.controller import (
     GitHubClient,
+    escalate_incomplete_recovery,
     finalize_recovery,
     load_json_bounded,
     prepare_incident,
@@ -160,10 +161,54 @@ def _cmd_finalize(args: argparse.Namespace) -> int:
     if evidence.get("mode") != "repair":
         print(json.dumps({"action": "noop", "mode": evidence.get("mode")}))
         return 0
-    proposal = load_json_bounded(rec / "proposal.json")
-    candidate = load_json_bounded(rec / "candidate.json")
-    review = load_json_bounded(rec / "review.json")
     gh = GitHubClient(os.environ["GITHUB_REPOSITORY"])
+    run_id = os.environ.get("GITHUB_RUN_ID", "")
+
+    proposal_path = rec / "proposal.json"
+    candidate_path = rec / "candidate.json"
+    review_path = rec / "review.json"
+    if not proposal_path.is_file():
+        res = escalate_incomplete_recovery(
+            gh=gh, evidence=evidence, recovery_dir=rec,
+            reason="Repair stage produced no proposal artifact (all backends failed or timed out).",
+            workflow_run_id=run_id,
+        )
+        print(json.dumps(res))
+        return 1
+    proposal = load_json_bounded(proposal_path)
+
+    if not candidate_path.is_file():
+        res = escalate_incomplete_recovery(
+            gh=gh, evidence=evidence, recovery_dir=rec,
+            reason="Publish stage did not produce a passing CI candidate.",
+            workflow_run_id=run_id,
+        )
+        print(json.dumps(res))
+        return 1
+    candidate = load_json_bounded(candidate_path)
+
+    if not review_path.is_file():
+        res = escalate_incomplete_recovery(
+            gh=gh, evidence=evidence, recovery_dir=rec,
+            reason="Independent review stage produced no verdict artifact (CI failed or reviewer unavailable).",
+            candidate=candidate,
+            workflow_run_id=run_id,
+        )
+        print(json.dumps(res))
+        return 1
+    review = load_json_bounded(review_path)
+
+    if not review.get("approved"):
+        res = escalate_incomplete_recovery(
+            gh=gh, evidence=evidence, recovery_dir=rec,
+            reason="Independent reviewer did not approve the candidate PR.",
+            review=review,
+            candidate=candidate,
+            workflow_run_id=run_id,
+        )
+        print(json.dumps(res))
+        return 1
+
     res = finalize_recovery(
         gh=gh,
         repo_root=Path(args.repo_root),
@@ -172,7 +217,7 @@ def _cmd_finalize(args: argparse.Namespace) -> int:
         proposal=proposal,
         candidate=candidate,
         review=review,
-        workflow_run_id=os.environ["GITHUB_RUN_ID"],
+        workflow_run_id=run_id,
     )
     print(json.dumps(res))
     return 0

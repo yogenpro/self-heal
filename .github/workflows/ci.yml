@@ -20,6 +20,8 @@ jobs:
           python-version: '3.12'
       - name: Run unit and security test suite
         run: python3 -m unittest discover -s tests -p 'test_*.py' -v
+      - name: Run Cloudflare Worker router test suite
+        run: node --test router/test/router.test.mjs
       - name: Verify all workflow actions are 40-char SHA pinned
         run: |
           python3 - << 'PY'

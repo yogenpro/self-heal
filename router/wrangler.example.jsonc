@@ -1,0 +1,25 @@
+// Example Wrangler configuration for self-heal-router.
+// Copy or generate a private deployment config with your own R2 bucket name,
+// SERVICE_REPO_MAP, and out-of-band Wrangler secrets (never commit secrets).
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "self-heal-router",
+  "main": "src/index.js",
+  "compatibility_date": "2026-04-01",
+  "workers_dev": false,
+  "preview_urls": false,
+  "observability": {
+    "enabled": false
+  },
+  "vars": {
+    "SELF_HEAL_ENABLED": "true",
+    "COOLDOWN_SECONDS": "21600",
+    "SERVICE_REPO_MAP": "{\"demo-collector\":\"example/demo-collector\"}"
+  },
+  "r2_buckets": [
+    {
+      "binding": "PINS_BUCKET",
+      "bucket_name": "self-heal-pins"
+    }
+  ]
+}
