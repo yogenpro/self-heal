@@ -328,6 +328,33 @@ class ControllerTests(unittest.TestCase):
             with self.assertRaises(PolicyError, msg=bad):
                 _validate_github_api_path(bad)
 
+    def test_prepare_accepts_declared_service_alias(self):
+        gh = _MockGitHub()
+        policy = {
+            "schema_version": 1,
+            "service": "collector-suite",
+            "service_aliases": ["collector-ingest", "collector-export"],
+            "autonomy_mode": "pr-only",
+            "allowed_paths": ["src/collector/*.py", "tests/test_*.py"],
+            "verify_workflow": "ci.yml",
+            "deploy_adapter": "host-pull",
+        }
+        incident = {
+            "schema_version": 1,
+            "service": "collector-ingest",
+            "repo": "example/demo",
+            "source": "grafana-loki",
+            "incident_id": "inc-alias-1",
+            "fingerprint": "abcdef123456",
+            "occurred_at": "2026-12-08T10:00:00Z",
+            "summary": "Parser KeyError on upstream field",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = prepare_incident(gh=gh, repo_root=root, policy=policy, incident=incident, recovery_dir=root / ".recovery")
+            self.assertEqual(out["mode"], "repair")
+            self.assertEqual(out["issue"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

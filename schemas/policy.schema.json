@@ -22,6 +22,16 @@
       "maxLength": 80,
       "pattern": "^[a-z0-9][a-z0-9._-]{0,79}$"
     },
+    "service_aliases": {
+      "type": "array",
+      "maxItems": 16,
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 80,
+        "pattern": "^[a-z0-9][a-z0-9._-]{0,79}$"
+      }
+    },
     "autonomy_mode": {
       "type": "string",
       "enum": ["pr-only", "bounded-auto-merge"]

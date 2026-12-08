@@ -161,14 +161,15 @@ def prepare_incident(
     """Trusted stage 1: validate incident, deduplicate, open tracking issue, classify non-code vs repair."""
     validate_json(incident, load_schema("incident"))
     require(incident["repo"] == gh.repo, "Incident repository mismatch")
-    require(incident["service"] == policy["service"], "Incident service does not match repo policy")
+    allowed_services = {policy["service"], *(policy.get("service_aliases") or ())}
+    require(incident["service"] in allowed_services, "Incident service does not match repo policy")
 
     repo_info = gh.api("")
     default_branch = str(repo_info["default_branch"])
     base_sha = gh.branch_sha(default_branch)
 
     fp = incident["fingerprint"]
-    marker = dedupe_marker(policy["service"], fp)
+    marker = dedupe_marker(incident["service"], fp)
     if has_existing_attempt(
         gh,
         marker,
