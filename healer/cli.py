@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Sequence
 
 from healer.agy_worker import serve_forever
+from healer.aws_ssm import export_to_github_env, fetch_ssm_backend_env
 from healer.backends import parse_chain, run_chain
 from healer.controller import (
     GitHubClient,
@@ -112,6 +113,32 @@ def _cmd_loki_push(args: argparse.Namespace) -> int:
 
 def _cmd_agy_worker(args: argparse.Namespace) -> int:
     serve_forever(bind=args.bind, port=args.port, max_concurrent=args.max_concurrent)
+    return 0
+
+
+def _cmd_fetch_ssm(args: argparse.Namespace) -> int:
+    loaded, skipped_placeholders, ignored_keys = fetch_ssm_backend_env(
+        prefix=args.prefix,
+        region=args.region,
+        access_key=os.environ.get("AWS_ACCESS_KEY_ID", ""),
+        secret_key=os.environ.get("AWS_SECRET_ACCESS_KEY", ""),
+        session_token=os.environ.get("AWS_SESSION_TOKEN") or None,
+    )
+    github_env = args.github_env or os.environ.get("GITHUB_ENV", "")
+    if not github_env:
+        raise RuntimeError("GITHUB_ENV is not set and --github-env was not provided")
+    exported = export_to_github_env(
+        loaded,
+        github_env_path=Path(github_env),
+        env_prefix=args.env_prefix,
+        clear_aws_env=args.clear_aws_env,
+    )
+    print(json.dumps({
+        "loaded_keys": exported,
+        "skipped_placeholders": skipped_placeholders,
+        "ignored_count": len(ignored_keys),
+        "aws_env_cleared": bool(args.clear_aws_env),
+    }))
     return 0
 
 
@@ -270,6 +297,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_wk.add_argument("--port", type=int, default=int(os.environ.get("AGY_WORKER_PORT", "8795")))
     p_wk.add_argument("--max-concurrent", type=int, default=int(os.environ.get("AGY_WORKER_MAX_CONCURRENT", "1")))
     p_wk.set_defaults(func=_cmd_agy_worker)
+
+    p_ssm = sub.add_parser("fetch-ssm", help="Fetch allowlisted backend secrets from AWS SSM into GITHUB_ENV")
+    p_ssm.add_argument("--prefix", default="/ci/self-heal/", help="Slash-delimited AWS SSM parameter path prefix")
+    p_ssm.add_argument("--region", default=os.environ.get("AWS_REGION", "us-west-2"))
+    p_ssm.add_argument("--env-prefix", default="", help="Optional prefix for exported env variable names (e.g. SSM_)")
+    p_ssm.add_argument("--github-env", default="", help="Override GITHUB_ENV file path (defaults to $GITHUB_ENV)")
+    p_ssm.add_argument("--clear-aws-env", action="store_true", help="Clear AWS_* STS variables in GITHUB_ENV after fetch")
+    p_ssm.set_defaults(func=_cmd_fetch_ssm)
 
     p_prep = sub.add_parser("prepare", help="Trusted stage 1: validate, dedupe, open issue, classify")
     p_prep.add_argument("--policy", required=True)

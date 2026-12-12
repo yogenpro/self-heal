@@ -46,6 +46,21 @@ on:
         required: false
         default: 300
         type: number
+      aws_role_arn:
+        description: Optional AWS IAM role ARN assumed via GitHub OIDC to fetch backend secrets from AWS SSM
+        required: false
+        default: ''
+        type: string
+      aws_region:
+        description: AWS region for OIDC STS and SSM Parameter Store
+        required: false
+        default: us-west-2
+        type: string
+      aws_ssm_prefix:
+        description: Slash-delimited AWS SSM Parameter Store path prefix for backend secrets
+        required: false
+        default: /ci/self-heal/
+        type: string
     secrets:
       AGY_WORKER_URL:
         required: false
@@ -146,6 +161,7 @@ jobs:
     permissions:
       contents: read
       actions: read
+      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -168,6 +184,27 @@ jobs:
         with:
           python-version: '3.12'
 
+      - name: Assume AWS OIDC role for backend credentials
+        if: inputs.aws_role_arn != ''
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e  # v6.3.2
+        with:
+          role-to-assume: ${{ inputs.aws_role_arn }}
+          aws-region: ${{ inputs.aws_region }}
+          role-session-name: self-heal-repair-${{ github.run_id }}
+
+      - name: Fetch backend credentials from AWS SSM and clear STS env
+        if: inputs.aws_role_arn != ''
+        env:
+          PYTHONPATH: .self-heal-engine
+          AWS_SSM_PREFIX: ${{ inputs.aws_ssm_prefix }}
+          AWS_REGION: ${{ inputs.aws_region }}
+        run: |
+          python3 -m healer fetch-ssm \
+            --prefix "$AWS_SSM_PREFIX" \
+            --region "$AWS_REGION" \
+            --env-prefix SSM_ \
+            --clear-aws-env
+
       - name: Drop sudo and enforce read-only checkout before AI invocation
         run: |
           rm -rf /tmp/self-heal-engine
@@ -188,17 +225,19 @@ jobs:
           REPAIR_CHAIN: ${{ inputs.repair_chain }}
           REPAIR_PROMPT_PATH: ${{ inputs.repair_prompt_path }}
           TIMEOUT_SECS: ${{ inputs.backend_timeout_seconds }}
-          AGY_WORKER_URL: ${{ secrets.AGY_WORKER_URL }}
-          AGY_WORKER_SECRET: ${{ secrets.AGY_WORKER_SECRET }}
-          AGY_CF_ACCESS_CLIENT_ID: ${{ secrets.AGY_CF_ACCESS_CLIENT_ID }}
-          AGY_CF_ACCESS_CLIENT_SECRET: ${{ secrets.AGY_CF_ACCESS_CLIENT_SECRET }}
-          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          OPENAI_COMPAT_BASE_URL: ${{ secrets.OPENAI_COMPAT_BASE_URL }}
-          OPENAI_COMPAT_API_KEY: ${{ secrets.OPENAI_COMPAT_API_KEY }}
+          AGY_WORKER_URL: ${{ secrets.AGY_WORKER_URL || env.SSM_AGY_WORKER_URL }}
+          AGY_WORKER_SECRET: ${{ secrets.AGY_WORKER_SECRET || env.SSM_AGY_WORKER_SECRET }}
+          AGY_CF_ACCESS_CLIENT_ID: ${{ secrets.AGY_CF_ACCESS_CLIENT_ID || env.SSM_AGY_CF_ACCESS_CLIENT_ID }}
+          AGY_CF_ACCESS_CLIENT_SECRET: ${{ secrets.AGY_CF_ACCESS_CLIENT_SECRET || env.SSM_AGY_CF_ACCESS_CLIENT_SECRET }}
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY || env.SSM_DEEPSEEK_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY || env.SSM_GEMINI_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY || env.SSM_OPENAI_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY || env.SSM_ANTHROPIC_API_KEY }}
+          OPENAI_COMPAT_BASE_URL: ${{ secrets.OPENAI_COMPAT_BASE_URL || env.SSM_OPENAI_COMPAT_BASE_URL }}
+          OPENAI_COMPAT_API_KEY: ${{ secrets.OPENAI_COMPAT_API_KEY || env.SSM_OPENAI_COMPAT_API_KEY }}
         run: |
+          unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_WEB_IDENTITY_TOKEN_FILE
+          for k in $(env | awk -F= '/^SSM_/{print $1}'); do unset "$k"; done
           PROMPT_FILE="/tmp/self-heal-engine/prompts/default-repair.md"
           if [ -n "$REPAIR_PROMPT_PATH" ] && [ -f "$REPAIR_PROMPT_PATH" ]; then
             PROMPT_FILE="$REPAIR_PROMPT_PATH"
@@ -293,6 +332,7 @@ jobs:
     permissions:
       contents: read
       actions: read
+      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -325,6 +365,27 @@ jobs:
         with:
           python-version: '3.12'
 
+      - name: Assume AWS OIDC role for backend credentials
+        if: inputs.aws_role_arn != ''
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e  # v6.3.2
+        with:
+          role-to-assume: ${{ inputs.aws_role_arn }}
+          aws-region: ${{ inputs.aws_region }}
+          role-session-name: self-heal-review-${{ github.run_id }}
+
+      - name: Fetch backend credentials from AWS SSM and clear STS env
+        if: inputs.aws_role_arn != ''
+        env:
+          PYTHONPATH: .self-heal-engine
+          AWS_SSM_PREFIX: ${{ inputs.aws_ssm_prefix }}
+          AWS_REGION: ${{ inputs.aws_region }}
+        run: |
+          python3 -m healer fetch-ssm \
+            --prefix "$AWS_SSM_PREFIX" \
+            --region "$AWS_REGION" \
+            --env-prefix SSM_ \
+            --clear-aws-env
+
       - name: Drop sudo and enforce read-only checkout before independent review
         run: |
           rm -rf /tmp/self-heal-engine
@@ -346,17 +407,19 @@ jobs:
           REVIEW_PROMPT_PATH: ${{ inputs.review_prompt_path }}
           PREFER_DISTINCT: ${{ inputs.prefer_distinct_reviewer_provider }}
           TIMEOUT_SECS: ${{ inputs.backend_timeout_seconds }}
-          AGY_WORKER_URL: ${{ secrets.AGY_WORKER_URL }}
-          AGY_WORKER_SECRET: ${{ secrets.AGY_WORKER_SECRET }}
-          AGY_CF_ACCESS_CLIENT_ID: ${{ secrets.AGY_CF_ACCESS_CLIENT_ID }}
-          AGY_CF_ACCESS_CLIENT_SECRET: ${{ secrets.AGY_CF_ACCESS_CLIENT_SECRET }}
-          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          OPENAI_COMPAT_BASE_URL: ${{ secrets.OPENAI_COMPAT_BASE_URL }}
-          OPENAI_COMPAT_API_KEY: ${{ secrets.OPENAI_COMPAT_API_KEY }}
+          AGY_WORKER_URL: ${{ secrets.AGY_WORKER_URL || env.SSM_AGY_WORKER_URL }}
+          AGY_WORKER_SECRET: ${{ secrets.AGY_WORKER_SECRET || env.SSM_AGY_WORKER_SECRET }}
+          AGY_CF_ACCESS_CLIENT_ID: ${{ secrets.AGY_CF_ACCESS_CLIENT_ID || env.SSM_AGY_CF_ACCESS_CLIENT_ID }}
+          AGY_CF_ACCESS_CLIENT_SECRET: ${{ secrets.AGY_CF_ACCESS_CLIENT_SECRET || env.SSM_AGY_CF_ACCESS_CLIENT_SECRET }}
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY || env.SSM_DEEPSEEK_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY || env.SSM_GEMINI_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY || env.SSM_OPENAI_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY || env.SSM_ANTHROPIC_API_KEY }}
+          OPENAI_COMPAT_BASE_URL: ${{ secrets.OPENAI_COMPAT_BASE_URL || env.SSM_OPENAI_COMPAT_BASE_URL }}
+          OPENAI_COMPAT_API_KEY: ${{ secrets.OPENAI_COMPAT_API_KEY || env.SSM_OPENAI_COMPAT_API_KEY }}
         run: |
+          unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_WEB_IDENTITY_TOKEN_FILE
+          for k in $(env | awk -F= '/^SSM_/{print $1}'); do unset "$k"; done
           PROMPT_FILE="/tmp/self-heal-engine/prompts/default-review.md"
           if [ -n "$REVIEW_PROMPT_PATH" ] && [ -f "$REVIEW_PROMPT_PATH" ]; then
             PROMPT_FILE="$REVIEW_PROMPT_PATH"
